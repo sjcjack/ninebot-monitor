@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import collections
 import ctypes
+from datetime import datetime
 import json
 import math
 import os
@@ -146,14 +147,73 @@ def speed_color(kmh: float) -> str:
     return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
 
 
+def project_on_segment(px: float, py: float, x1: float, y1: float,
+                       x2: float, y2: float) -> tuple[float, float]:
+    """返回 (点到线段的距离, 投影比例 0~1)，用于在轨迹上插值出时间/时速/电压。"""
+    dx, dy = x2 - x1, y2 - y1
+    if dx == 0 and dy == 0:
+        return math.hypot(px - x1, py - y1), 0.0
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy)), t
+
+
 def dist_to_segment(px: float, py: float, x1: float, y1: float,
                     x2: float, y2: float) -> float:
     """点到线段的最短距离，用来判断鼠标是否落在轨迹上。"""
-    dx, dy = x2 - x1, y2 - y1
-    if dx == 0 and dy == 0:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+    return project_on_segment(px, py, x1, y1, x2, y2)[0]
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """两点球面距离（公里），用于按里程/速度推算轨迹点时间。"""
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(min(1.0, a)))
+
+
+def enrich_track(detail: TripDetail,
+                 ref_voltage: float | None = None,
+                 ref_pct: float | None = None) -> None:
+    """给轨迹点补上推算时间与估算电压（原地修改）。
+
+    ninecli 的 trail 是 `经度,纬度,速度,电量`，**没有逐点时间戳，也没有电压**。
+    时间：按相邻点球面距离 / 两点均速累加，再整体缩放，使首尾对齐 start_time/end_time。
+    电压：按电量做线性曲线（13 串锂电约 42.0V 空电 ~ 54.6V 满电）；
+          若提供当前实测电压/电量，则用它们的差值校准，更贴近这台车。
+    两者都是推算值，界面会标注“推算/估算”，不冒充服务端原始数据。
+    """
+    pts = detail.points
+    if not pts:
+        return
+
+    offsets = [0.0]
+    for i in range(1, len(pts)):
+        a, b = pts[i - 1], pts[i]
+        km = _haversine_km(a.lat, a.lon, b.lat, b.lon)
+        v = (a.speed + b.speed) / 2.0
+        if v < 1.0:
+            v = 1.0
+        offsets.append(offsets[-1] + km / v * 3600.0)
+
+    duration = 0.0
+    if detail.start_ts is not None and detail.end_ts is not None:
+        duration = max(0.0, detail.end_ts - detail.start_ts)
+    total = offsets[-1]
+    scale = duration / total if total > 0 and duration > 0 else 0.0
+
+    def curve(pct: float) -> float:
+        return 42.0 + 12.6 * max(0.0, min(100.0, pct)) / 100.0
+
+    offset = 0.0
+    if ref_voltage is not None and ref_pct is not None:
+        offset = ref_voltage - curve(ref_pct)
+
+    for i, p in enumerate(pts):
+        p.t_offset = offsets[i] * scale
+        if p.pct is not None:
+            p.voltage = round(max(38.0, min(60.0, curve(p.pct) + offset)), 1)
 
 
 def _run_quiet(cmd: list[str], timeout: float = 10.0) -> str:
@@ -392,7 +452,9 @@ class TrackPoint:
     lon: float
     lat: float
     speed: float = 0.0        # 设备上报的瞬时时速 km/h
-    pct: float | None = None  # 该点电量 %（部分车型字段含义可能不同，仅作参考）
+    pct: float | None = None  # 该点电量 %（trail 第 4 字段）
+    t_offset: float | None = None   # 距出发的秒数（按里程/速度推算，非服务端原值）
+    voltage: float | None = None    # 电压估算值 V（trail 没有电压字段，由电量曲线推算）
 
 
 @dataclass
@@ -2872,8 +2934,8 @@ class TravelPanel:
 class TripMapPanel:
     """轨迹浮窗：在地图上画出一次骑行的完整路线，按速度着色。
 
-    -  trace 点自带速度字段，直接拿来做颜色与悬停时速（trail 没有逐点时间戳，
-         用距离/时间反推反而失真）。
+    -  trace 点自带速度字段、电量字段，但**没有逐点时间戳和电压**；
+         悬停时用里程/均速推算时间、用电量曲线估算电压，界面明确标“推算/估算”。
     -  地图瓦片复用主界面的 MapTiles（含本地缓存和 GCJ-02 偏移）。
     -  整块 Canvas 手绘，和卡片/行程列表保持同一套深色圆角风格。
     """
@@ -2903,7 +2965,7 @@ class TripMapPanel:
         self._geo = None
         self._pts_px: list[tuple[float, float]] = []
         self._segs: list[tuple[float, float, float, float, float]] = []
-        self._hover: int | None = None
+        self._hover: tuple[int, float] | None = None  # (段号, 段内比例)
         self._map_gen = 0
         self._close_box = (0, 0, 0)
         self._tiles = MapTiles(self.app.config.get("tile_source", "amap"))
@@ -2977,6 +3039,17 @@ class TripMapPanel:
         def work():
             try:
                 detail = self.app.backend.travel_detail(sn, self.trip.travel_id)
+                # 用当前实测电压/电量校准电压曲线；取不到就用默认 13 串锂电曲线
+                ref_v = ref_pct = None
+                try:
+                    bt = self.app.backend.battery(sn)
+                    for pack in bt.packs:
+                        if pack.voltage and pack.electricity is not None:
+                            ref_v, ref_pct = pack.voltage, pack.electricity
+                            break
+                except Exception:
+                    pass
+                enrich_track(detail, ref_v, ref_pct)
                 self.app.post(lambda: self._apply(detail))
             except Exception as exc:
                 msg = str(exc)
@@ -3113,19 +3186,60 @@ class TripMapPanel:
             c.create_text(W // 2, self.HEAD + 40, text="这次行程只有 1 个轨迹点",
                           fill="#334", anchor="n", font=("Microsoft YaHei UI", -16))
 
-        # 悬停时速气泡（画在轨迹之上）
-        if self._hover is not None and self._hover < len(self._segs):
-            x1, y1, x2, y2, speed = self._segs[self._hover]
-            tx, ty = (x1 + x2) / 2, self.HEAD + (y1 + y2) / 2
+        # 悬停气泡：时间 / 时速 / 电压（时间与电压均为推算值）
+        if self._hover is not None and self._hover[0] < len(self._segs):
+            idx, frac = self._hover
+            x1, y1, x2, y2, seg_speed = self._segs[idx]
+            tx, ty = x1 + (x2 - x1) * frac, self.HEAD + y1 + (y2 - y1) * frac
             c.create_oval(tx - 6, ty - 6, tx + 6, ty + 6,
-                          fill=speed_color(speed), outline="#ffffff", width=2)
-            bw, bh = 110, 30
+                          fill=speed_color(seg_speed), outline="#ffffff", width=2)
+            pts = self.detail.points if self.detail else []
+            p1 = pts[idx] if idx < len(pts) else None
+            p2 = pts[idx + 1] if idx + 1 < len(pts) else p1
+
+            def lerp(a, b):
+                if a is None:
+                    return b
+                if b is None:
+                    return a
+                return a + (b - a) * frac
+
+            speed_v = lerp(p1.speed if p1 else None, p2.speed if p2 else None)
+            if speed_v is None:
+                speed_v = seg_speed
+            t_off = lerp(p1.t_offset if p1 else None, p2.t_offset if p2 else None)
+            volt = lerp(p1.voltage if p1 else None, p2.voltage if p2 else None)
+            pct = lerp(p1.pct if p1 else None, p2.pct if p2 else None)
+
+            if self.detail and self.detail.start_ts is not None and t_off is not None:
+                try:
+                    stamp = self.detail.start_ts + t_off
+                    time_text = datetime.fromtimestamp(stamp).strftime("%H:%M:%S")
+                except Exception:
+                    time_text = "--:--:--"
+            else:
+                time_text = "--:--:--"
+
+            lines = [f"{time_text}（推算）"]
+            second = f"时速 {speed_v:.1f} km/h"
+            if volt is not None:
+                second += f"  ·  电压 ≈{volt:.1f} V"
+            lines.append(second)
+            if pct is not None:
+                lines.append(f"电量 {pct:.1f}%  ·  电压按电量曲线估算")
+
+            bw, bh = 250, 24 + 20 * len(lines)
             bx = max(6, min(W - bw - 6, tx - bw / 2))
-            by = ty - 46
+            by = ty - bh - 20
+            if by < self.HEAD + 6:
+                by = ty + 20
             draw_round_rect(c, bx, by, bx + bw, by + bh, 10, "#141418")
-            c.create_text(bx + bw / 2, by + bh / 2,
-                          text=f"时速 {speed:.1f} km/h", fill=self.TEXT,
-                          anchor="center", font=("Microsoft YaHei UI", -15, "bold"))
+            for j, text in enumerate(lines):
+                c.create_text(bx + 12, by + 10 + j * 20, text=text,
+                              fill=self.TEXT if j == 0 else self.SUB, anchor="nw",
+                              font=("Microsoft YaHei UI",
+                                    -14 if j == 0 else -12,
+                                    "bold" if j == 0 else "normal"))
 
         self._draw_head(c)
         self._draw_legend(c)
@@ -3172,7 +3286,7 @@ class TripMapPanel:
             c.create_text(lx, by + bar_h + 3, text=label, fill=self.DIM,
                           anchor="n" if frac < 0.1 else ("ne" if frac >= 1 else "n"),
                           font=("Microsoft YaHei UI", -11))
-        c.create_text(self.W - self.PAD, y0 + 18, text="鼠标移到轨迹上看时速",
+        c.create_text(self.W - self.PAD, y0 + 18, text="鼠标移到轨迹上看时间 / 时速 / 电压",
                       fill=self.SUB, anchor="ne", font=("Microsoft YaHei UI", -13))
         c.create_text(self.W - self.PAD, y0 + 35, text="蓝 → 青 → 绿 → 黄 → 红：由慢到快",
                       fill=self.DIM, anchor="ne", font=("Microsoft YaHei UI", -11))
@@ -3188,13 +3302,14 @@ class TripMapPanel:
         if not self._segs:
             return
         mx, my = evt.x, evt.y - self.HEAD
-        best, best_d = None, 14.0
+        best, best_t, best_d = None, 0.0, 14.0
         for i, (x1, y1, x2, y2, _v) in enumerate(self._segs):
-            d = dist_to_segment(mx, my, x1, y1, x2, y2)
+            d, t = project_on_segment(mx, my, x1, y1, x2, y2)
             if d < best_d:
-                best, best_d = i, d
-        if best != self._hover:
-            self._hover = best
+                best, best_t, best_d = i, t, d
+        new_hover = None if best is None else (best, best_t)
+        if new_hover != self._hover:
+            self._hover = new_hover
             self.draw()
 
     def _on_click(self, evt) -> None:
