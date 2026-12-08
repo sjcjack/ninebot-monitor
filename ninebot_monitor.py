@@ -2391,6 +2391,7 @@ class DesktopCard:
         self.draw()
 
     def _show_error(self, msg: str) -> None:
+        log("卡片刷新失败: " + msg.splitlines()[0][:200])
         self.message = msg.splitlines()[0][:40]
         self.draw()
 
