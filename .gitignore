@@ -1,0 +1,31 @@
+# 内置 Python 运行时（约 94MB，不入库）
+Runtime/
+*.pyc
+__pycache__/
+
+# 本地登录凭据、配置、日志、地图缓存（绝不入库）
+.ninebot-monitor/
+tokens.json
+config.json
+monitor.log
+ninecli-data/
+tiles/
+
+# 含真实车辆位置 / 行程 / 轨迹的截图（公开仓库不放）
+预览图/主界面-真实数据.png
+预览图/完整界面.png
+预览图/行程浮窗-向下滚动后.png
+预览图/行程列表-点开轨迹.png
+预览图/桌面卡片-收起态加行程浮窗.png
+预览图/桌面卡片-展开态加行程浮窗.png
+预览图/轨迹地图-彩色速度.png
+预览图/轨迹地图-悬停时速.png
+预览图/轨迹地图-长途.png
+效果图/_proto.png
+
+# 编辑器 / 系统杂项
+.DS_Store
+.idea/
+.vscode/
+*.swp
+Thumbs.db
